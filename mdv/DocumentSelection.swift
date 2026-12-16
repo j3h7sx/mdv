@@ -4,7 +4,8 @@ import SwiftUI
 
 /// Selection coordinates are local to a Markdown block, so mounting an earlier
 /// lazy row cannot shift either endpoint. Text comes from the actual rendered
-/// fields where available; unmounted rows use MarkdownUI's plain-text export.
+/// fields where available; unmounted rows lazily render MarkdownUI's plain-text
+/// export on demand rather than eagerly parsing the whole document on load.
 struct DocumentTextSelection {
     struct Position: Equatable, Comparable {
         var block: Int
@@ -14,31 +15,118 @@ struct DocumentTextSelection {
         }
     }
 
+    final class LazyStore {
+        let blocks: [String]
+        let smartTypography: Bool
+        var cache: [String?]
+
+        init(blocks: [String], smartTypography: Bool) {
+            self.blocks = blocks
+            self.smartTypography = smartTypography
+            self.cache = Array(repeating: nil, count: blocks.count)
+        }
+
+        private static let mermaidRegex: NSRegularExpression? = try? NSRegularExpression(
+            pattern: #"(?ims)^ {0,3}(`{3,}|~{3,})mermaid[^\n]*\n.*?^ {0,3}\1[ \t]*(?:\n|$)"#
+        )
+
+        func text(at index: Int) -> String {
+            if let cached = cache[index] { return cached }
+            let raw = blocks[index]
+            let visibleSource: String
+            if raw.range(of: "mermaid", options: .caseInsensitive) != nil,
+               let regex = Self.mermaidRegex {
+                let ns = raw as NSString
+                visibleSource = regex.stringByReplacingMatches(
+                    in: raw,
+                    range: NSRange(location: 0, length: ns.length),
+                    withTemplate: ""
+                )
+            } else {
+                visibleSource = raw
+            }
+            let rendered = MarkdownContent(
+                smartTypography ? smartenMarkdown(visibleSource) : visibleSource
+            ).renderPlainText()
+            cache[index] = rendered
+            return rendered
+        }
+    }
+
     var text: [String] = []
+    private var lazyStore: LazyStore?
     var anchor: Position?
     var extent: Position?
     var selectsAll = false
+
+    init(text: [String] = [], anchor: Position? = nil, extent: Position? = nil, selectsAll: Bool = false) {
+        self.text = text
+        self.lazyStore = nil
+        self.anchor = anchor
+        self.extent = extent
+        self.selectsAll = selectsAll
+    }
+
+    var blockCount: Int { lazyStore?.blocks.count ?? text.count }
+    var isEmpty: Bool { blockCount == 0 }
+    var blockIndices: Range<Int> { 0..<blockCount }
+    var materializedLazyBlockCount: Int {
+        lazyStore?.cache.reduce(0) { $0 + ($1 == nil ? 0 : 1) } ?? text.count
+    }
+
+    mutating func configureLazy(blocks: [String], smartTypography: Bool) {
+        text = []
+        lazyStore = LazyStore(blocks: blocks, smartTypography: smartTypography)
+    }
+
+    mutating func setRenderedText(_ rendered: String, forBlock block: Int) {
+        if let lazyStore {
+            if lazyStore.cache.indices.contains(block) {
+                lazyStore.cache[block] = rendered
+            }
+        } else if text.indices.contains(block) {
+            text[block] = rendered
+        }
+    }
+
+    func plainText(for block: Int) -> String {
+        if let lazyStore {
+            return lazyStore.text(at: block)
+        }
+        return text[block]
+    }
 
     var hasSelection: Bool { selectsAll || (anchor != nil && extent != nil && anchor != extent) }
 
     mutating func clear() { anchor = nil; extent = nil; selectsAll = false }
 
     func range(in block: Int) -> NSRange? {
-        guard text.indices.contains(block) else { return nil }
-        let length = (text[block] as NSString).length
-        if selectsAll { return NSRange(location: 0, length: length) }
-        guard let anchor, let extent else { return nil }
-        let start = min(anchor, extent), end = max(anchor, extent)
-        guard block >= start.block && block <= end.block else { return nil }
-        let lo = block == start.block ? min(start.offset, length) : 0
-        let hi = block == end.block ? min(end.offset, length) : length
-        return NSRange(location: lo, length: max(0, hi - lo))
+        guard block >= 0, block < blockCount else { return nil }
+        if !selectsAll {
+            guard let anchor, let extent else { return nil }
+            let start = min(anchor, extent), end = max(anchor, extent)
+            guard block >= start.block && block <= end.block else { return nil }
+            let length = (plainText(for: block) as NSString).length
+            let lo = block == start.block ? min(start.offset, length) : 0
+            let hi = block == end.block ? min(end.offset, length) : length
+            return NSRange(location: lo, length: max(0, hi - lo))
+        }
+        let length = (plainText(for: block) as NSString).length
+        return NSRange(location: 0, length: length)
     }
 
     var copiedText: String {
-        text.indices.compactMap { block in
+        if selectsAll {
+            return blockIndices.map { plainText(for: $0) }.joined(separator: "\n\n")
+        }
+        guard let anchor, let extent, anchor != extent else { return "" }
+        let start = min(anchor, extent), end = max(anchor, extent)
+        let loBlock = max(0, start.block)
+        let hiBlock = min(blockCount - 1, end.block)
+        guard loBlock <= hiBlock else { return "" }
+        return (loBlock...hiBlock).compactMap { block -> String? in
             guard let range = range(in: block) else { return nil }
-            return (text[block] as NSString).substring(with: range)
+            return (plainText(for: block) as NSString).substring(with: range)
         }.joined(separator: "\n\n")
     }
 }
@@ -59,6 +147,7 @@ struct DocumentSelectionBlock: NSViewRepresentable {
 /// MarkdownUI/SwiftUI renderer still owns every glyph, image and control.
 struct DocumentSelection: NSViewRepresentable {
     let blocks: [String]
+    let documentVersion: Int
     let identity: String
     let smartTypography: Bool
     let openURL: OpenURLAction
@@ -68,8 +157,9 @@ struct DocumentSelection: NSViewRepresentable {
     func updateNSView(_ view: SelectionView, context: Context) {
         view.openURL = openURL
         view.scrollToBlock = scrollToBlock
-        view.updateDocument(blocks: blocks, identity: identity, smartTypography: smartTypography)
-        view.scheduleRefresh()
+        if view.updateDocumentIfNeeded(blocks: blocks, version: documentVersion, identity: identity, smartTypography: smartTypography) {
+            view.scheduleRefresh()
+        }
     }
     static func dismantleNSView(_ view: SelectionView, coordinator: ()) { view.stop() }
 
@@ -87,6 +177,7 @@ struct DocumentSelection: NSViewRepresentable {
         var scrollToBlock: (Int) -> Void = { _ in }
         private var revealAfterLayout = false
         private var source: [String] = []
+        private var lastVersion: Int = -1
         private var documentID = ""
         private var smart = false
         private var runs: [Run] = []
@@ -107,19 +198,26 @@ struct DocumentSelection: NSViewRepresentable {
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
         var hasSelection: Bool { selection.hasSelection }
 
+        @discardableResult
+        func updateDocumentIfNeeded(blocks: [String], version: Int, identity: String, smartTypography: Bool) -> Bool {
+            guard version != lastVersion || identity != documentID || smartTypography != smart else { return false }
+            lastVersion = version
+            applyDocument(blocks: blocks, identity: identity, smartTypography: smartTypography)
+            return true
+        }
+
         func updateDocument(blocks: [String], identity: String, smartTypography: Bool) {
             guard blocks != source || identity != documentID || smartTypography != smart else { return }
+            lastVersion = -1
+            applyDocument(blocks: blocks, identity: identity, smartTypography: smartTypography)
+        }
+
+        private func applyDocument(blocks: [String], identity: String, smartTypography: Bool) {
             source = blocks; documentID = identity; smart = smartTypography
             selection.clear()
             isReading = true
             revealAfterLayout = false
-            selection.text = blocks.map {
-                // A diagram has no selectable source until its Source control is used.
-                let visibleSource = $0.replacingOccurrences(
-                    of: #"(?ims)^ {0,3}(`{3,}|~{3,})mermaid[^\n]*\n.*?^ {0,3}\1[ \t]*(?:\n|$)"#,
-                    with: "", options: .regularExpression)
-                return MarkdownContent(smartTypography ? smartenMarkdown(visibleSource) : visibleSource).renderPlainText()
-            }
+            selection.configureLazy(blocks: blocks, smartTypography: smartTypography)
             runs = []
             needsDisplay = true
         }
@@ -183,15 +281,28 @@ struct DocumentSelection: NSViewRepresentable {
                 for child in view.subviews { visit(child) }
             }
             visit(root)
-            markers.sort { $0.0 < $1.0 }
+            markers.sort { $0.1.minY < $1.1.minY }
             var grouped: [Int: [(NSTextField, NSRect)]] = [:]
             for field in fields where !field.stringValue.isEmpty {
                 let rect = convert(field.bounds, from: field)
-                guard let marker = markers.first(where: { rect.midY >= $0.1.minY - 1 && rect.midY <= $0.1.maxY + 1 }) else { continue }
-                grouped[marker.0, default: []].append((field, rect))
+                let midY = rect.midY
+                // Binary search markers sorted by minY
+                var lo = 0, hi = markers.count
+                while lo < hi {
+                    let mid = (lo + hi) >> 1
+                    if markers[mid].1.maxY + 1 < midY {
+                        lo = mid + 1
+                    } else {
+                        hi = mid
+                    }
+                }
+                if lo < markers.count, midY >= markers[lo].1.minY - 1, midY <= markers[lo].1.maxY + 1 {
+                    grouped[markers[lo].0, default: []].append((field, rect))
+                }
             }
+            markers.sort { $0.0 < $1.0 }
             runs = []
-            for (index, _) in markers where selection.text.indices.contains(index) {
+            for (index, _) in markers where index >= 0 && index < selection.blockCount {
                 guard let fields = grouped[index], !fields.isEmpty else { continue }
                 let sorted = fields.sorted {
                     abs($0.1.minY - $1.1.minY) < 3 ? $0.1.minX < $1.1.minX : $0.1.minY < $1.1.minY
@@ -204,7 +315,7 @@ struct DocumentSelection: NSViewRepresentable {
                     text += field.stringValue
                     previous = rect
                 }
-                selection.text[index] = text
+                selection.setRenderedText(text, forBlock: index)
                 let length = (text as NSString).length
                 if var anchor = selection.anchor, anchor.block == index {
                     anchor.offset = min(anchor.offset, length)
@@ -394,33 +505,35 @@ struct DocumentSelection: NSViewRepresentable {
             refreshRuns()
             selection.selectsAll = true
             selection.anchor = .init(block: 0, offset: 0)
-            if let last = selection.text.indices.last {
-                selection.extent = .init(block: last, offset: (selection.text[last] as NSString).length)
+            if let last = selection.blockIndices.last {
+                selection.extent = .init(block: last, offset: (selection.plainText(for: last) as NSString).length)
             }
             needsDisplay = true
         }
         func validateUserInterfaceItem(_ item: NSValidatedUserInterfaceItem) -> Bool {
             if item.action == #selector(copy(_:)) { return selection.hasSelection }
-            if item.action == #selector(selectAll(_:)) { return !selection.text.isEmpty }
+            if item.action == #selector(selectAll(_:)) { return !selection.isEmpty }
             return false
         }
 
         override func keyDown(with event: NSEvent) {
             guard [123, 124, 125, 126].contains(event.keyCode) else { super.keyDown(with: event); return }
             refreshRuns()
-            guard !selection.text.isEmpty else { return }
+            guard !selection.isEmpty else { return }
             let forward = event.keyCode == 124 || event.keyCode == 125
             let modify = event.modifierFlags.contains(.shift)
             if selection.selectsAll {
                 selection.anchor = .init(block: 0, offset: 0)
-                selection.extent = .init(block: selection.text.count - 1, offset: (selection.text.last! as NSString).length)
+                let lastIdx = selection.blockCount - 1
+                selection.extent = .init(block: lastIdx, offset: (selection.plainText(for: lastIdx) as NSString).length)
                 selection.selectsAll = false
             }
             var position = selection.extent ?? .init(block: 0, offset: 0)
             if !modify, let anchor = selection.anchor, let extent = selection.extent, anchor != extent {
                 position = forward ? max(anchor, extent) : min(anchor, extent)
             } else if event.modifierFlags.contains(.command) && (event.keyCode == 125 || event.keyCode == 126) {
-                position = forward ? .init(block: selection.text.count - 1, offset: (selection.text.last! as NSString).length) : .init(block: 0, offset: 0)
+                let lastIdx = selection.blockCount - 1
+                position = forward ? .init(block: lastIdx, offset: (selection.plainText(for: lastIdx) as NSString).length) : .init(block: 0, offset: 0)
             } else if event.modifierFlags.contains(.command) {
                 if let run = run(containing: position) {
                     let local = min(position.offset - run.offset, run.length - 1)
@@ -436,14 +549,14 @@ struct DocumentSelection: NSViewRepresentable {
                         .filter { forward ? $0.minY > rect.minY + 2 : $0.minY < rect.minY - 2 }
                     if let target = candidates.min(by: { abs($0.minY - rect.minY) < abs($1.minY - rect.minY) }) {
                         position = self.position(at: NSPoint(x: rect.minX, y: target.midY), includingOffscreen: true)?.0 ?? position
-                    } else if forward, position.block + 1 < selection.text.count {
+                    } else if forward, position.block + 1 < selection.blockCount {
                         position = .init(block: position.block + 1, offset: 0)
                     } else if !forward, position.block > 0 {
-                        position = .init(block: position.block - 1, offset: (selection.text[position.block - 1] as NSString).length)
+                        position = .init(block: position.block - 1, offset: (selection.plainText(for: position.block - 1) as NSString).length)
                     }
                 }
             } else {
-                let string = selection.text[position.block] as NSString
+                let string = selection.plainText(for: position.block) as NSString
                 let offset = min(position.offset, string.length)
                 if event.modifierFlags.contains(.option) {
                     position.offset = NSAttributedString(string: string as String).nextWord(from: offset, forward: forward)
@@ -451,10 +564,10 @@ struct DocumentSelection: NSViewRepresentable {
                     position.offset = NSMaxRange(string.rangeOfComposedCharacterSequence(at: offset))
                 } else if !forward, offset > 0 {
                     position.offset = string.rangeOfComposedCharacterSequence(at: offset - 1).location
-                } else if forward, position.block + 1 < selection.text.count {
+                } else if forward, position.block + 1 < selection.blockCount {
                     position = .init(block: position.block + 1, offset: 0)
                 } else if !forward, position.block > 0 {
-                    position = .init(block: position.block - 1, offset: (selection.text[position.block - 1] as NSString).length)
+                    position = .init(block: position.block - 1, offset: (selection.plainText(for: position.block - 1) as NSString).length)
                 }
             }
             if !modify || selection.anchor == nil { selection.anchor = position }

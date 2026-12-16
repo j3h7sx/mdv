@@ -58,10 +58,6 @@ struct ContentView: View {
     @AppStorage("mdv_inspector_visible") private var inspectorVisible: Bool = false
     @State private var tocSelectedBlock: Int? = nil
     @State private var tocScrollTrigger: Int? = nil
-    @State private var hoveredHeading: Int? = nil
-    @State private var tocSearchQuery: String = ""
-    @State private var tocSearchVisible: Bool = false
-    @FocusState private var tocSearchFocused: Bool
     private let inspectorWidth: CGFloat = 240
 
     // External editor (Edit button in toolbar)
@@ -120,15 +116,17 @@ struct ContentView: View {
     @State private var dropTargetBookmarkID: Int64? = nil
     @State private var hoveredPlaceholder = false
 
-    /// Block-indices currently visible in the markdown viewport. Updated via
-    /// each block's .onAppear / .onDisappear. The minimum is the topmost
-    /// visible block, which is what we anchor a new bookmark to.
-    @State private var visibleBlocks: Set<Int> = []
+    /// Block-indices currently visible in the markdown viewport. Stored in a
+    /// non-observable reference box because `body` never reads it — only
+    /// imperative handlers (bookmarking, scroll persistence, nav snapshots)
+    /// do. Keeping it out of `@State` avoids invalidating `ContentView.body`
+    /// on every block appearance/disappearance during scroll.
+    @State private var visibleBlocksTracker = VisibleBlocksTracker()
 
-    /// Block the mouse is currently hovering. Drives the bookmark-anchor
-    /// indicator (subtle accent stripe + tint) so the user can see what
-    /// ⌘D will bookmark — there's no caret in a viewer.
-    @State private var hoveredBlock: Int? = nil
+    /// Tracks the currently hovered block for imperative bookmark/placeholder
+    /// commands and dispatches hover highlights directly to individual row
+    /// views without invalidating `ContentView.body`.
+    @State private var hoveredBlockTracker = HoveredBlockTracker()
     /// When non-nil, the markdown view scrolls to this block on next layout.
     /// Used after loading a file via a bookmark / ⌘0 to land on the anchor.
     @State private var pendingAnchorBlock: Int? = nil
@@ -190,6 +188,7 @@ struct ContentView: View {
     @State private var isSearching = false
     @State private var query = ""
     @State private var matches: [SearchMatch] = []
+    @State private var matchingBlockIndices: Set<Int> = []
     @State private var currentMatchIndex: Int = 0
     @State private var findFieldRequestFocus: Bool = false
     @StateObject private var keyMonitor = KeyMonitor()
@@ -454,7 +453,7 @@ struct ContentView: View {
             // (because their views were never unmounted), and SwiftUI's
             // `.onAppear` / `.onDisappear` will manage the rest as the
             // user scrolls.
-            visibleBlocks = visibleBlocks.filter { $0 < blocks.count }
+            visibleBlocksTracker.blocks = visibleBlocksTracker.blocks.filter { $0 < blocks.count }
             // Anchor precedence on a new document load:
             //   1. bookmark / placeholder jump (pendingPostLoadAnchor)
             //   2. fragment link click (pendingFragment)
@@ -1291,46 +1290,36 @@ struct ContentView: View {
             } else {
                 ScrollViewReader { proxy in
                     ScrollView {
+                        let currentMatchBlock: Int? = (isSearching && matches.indices.contains(currentMatchIndex))
+                            ? matches[currentMatchIndex].blockIndex
+                            : nil
+                        let activeSearch = isSearching && !query.isEmpty
                         LazyVStack(alignment: .leading, spacing: 8) {
-                            ForEach(Array(blocks.enumerated()), id: \.offset) { (idx, block) in
-                                blockView(block: block, idx: idx)
-                                    .textSelection(.enabled)
-                                    .background(DocumentSelectionBlock(index: idx))
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: 4)
-                                            .fill(blockBackground(forBlock: idx))
-                                            .animation(.easeOut(duration: 0.18), value: currentMatchIndex)
-                                            .animation(.easeOut(duration: 0.18), value: matches)
-                                            .animation(.easeOut(duration: 0.18), value: isSearching)
-                                            .animation(.easeOut(duration: 0.12), value: hoveredBlock)
-                                    )
-                                    .overlay(alignment: .leading) {
-                                        // Accent stripe along the left edge of the hovered block —
-                                        // this is the "you will bookmark here" affordance, since a
-                                        // read-only viewer has no insertion caret.
-                                        if hoveredBlock == idx && highlightColor(forBlock: idx) == .clear {
-                                            Rectangle()
-                                                .fill(themes.current.accent)
-                                                .frame(width: 2)
-                                                .padding(.vertical, 1)
-                                                .transition(.opacity)
-                                        }
-                                    }
-                                    .contentShape(Rectangle())
-                                    .id("block-\(idx)")
-                                    .onAppear { visibleBlocks.insert(idx) }
-                                    .onDisappear {
-                                        visibleBlocks.remove(idx)
-                                        if hoveredBlock == idx { hoveredBlock = nil }
-                                    }
-                                    .onHover { inside in
-                                        if inside { hoveredBlock = idx }
-                                        else if hoveredBlock == idx { hoveredBlock = nil }
-                                    }
+                            ForEach(blocks.indices, id: \.self) { idx in
+                                let isMatch = activeSearch && matchingBlockIndices.contains(idx)
+                                let isCurrentMatch = isMatch && (currentMatchBlock == idx)
+                                MarkdownBlockRow(
+                                    block: blocks[idx],
+                                    idx: idx,
+                                    smartTypography: smartTypographyEnabled,
+                                    theme: themes.current,
+                                    fontScale: themes.fontScale,
+                                    isMatch: isMatch,
+                                    isCurrentMatch: isCurrentMatch,
+                                    activeQuery: isMatch ? query : "",
+                                    visibleTracker: visibleBlocksTracker,
+                                    hoverTracker: hoveredBlockTracker
+                                )
+                                .equatable()
+                                .id("block-\(idx)")
                             }
                         }
+                        .markdownTheme(themes.cachedMarkdownTheme)
+                        .markdownCodeSyntaxHighlighter(.mdv(theme: themes.current))
+                        .markdownImageProvider(LocalImageProvider(
+                            baseURL: currentDocumentDirectory,
+                            loadRemoteImages: loadRemoteImages
+                        ))
                         .padding(.horizontal, themes.current.articleHorizontalPadding)
                         .padding(.vertical, 28)
                         .frame(maxWidth: themes.current.articleMaxWidth ?? .infinity, alignment: .leading)
@@ -1339,6 +1328,7 @@ struct ContentView: View {
                         .background(DocumentScrollKeys())
                         .overlay(DocumentSelection(
                             blocks: blocks,
+                            documentVersion: document.version,
                             identity: selectedEntry?.path ?? "",
                             smartTypography: smartTypographyEnabled,
                             openURL: OpenURLAction { url in handleLinkClick(url) },
@@ -1454,17 +1444,6 @@ struct ContentView: View {
 
     private var tocHeadings: [TOCHeading] { document.tocHeadings }
 
-    /// `tocHeadings`, optionally narrowed to entries matching `tocSearchQuery`
-    /// (case-/diacritic-insensitive substring on the heading text). Empty
-    /// query passes everything through.
-    private var filteredTocHeadings: [TOCHeading] {
-        let q = tocSearchQuery.trimmingCharacters(in: .whitespaces)
-        guard !q.isEmpty else { return tocHeadings }
-        return tocHeadings.filter {
-            $0.text.range(of: q, options: [.caseInsensitive, .diacriticInsensitive]) != nil
-        }
-    }
-
     // MARK: - Right inspector (TOC + Bookmarks)
 
     private var inspectorPanel: some View {
@@ -1528,120 +1507,16 @@ struct ContentView: View {
     }
 
     private var tocPane: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 0) {
-                Text("On this page")
-                    .font(.system(size: 11, weight: .semibold))
-                    .textCase(.uppercase)
-                    .tracking(0.6)
-                    .foregroundStyle(themes.current.tertiaryText)
-                Spacer()
-                if !tocSearchVisible {
-                    Button {
-                        withAnimation(.easeOut(duration: 0.20)) {
-                            tocSearchVisible = true
-                        }
-                        // Focus once the field has appeared. Without the
-                        // delay SwiftUI hands the focus request to a view
-                        // that doesn't yet exist and the field stays cold.
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                            tocSearchFocused = true
-                        }
-                    } label: {
-                        Image(systemName: "magnifyingglass")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(themes.current.tertiaryText)
-                            .frame(width: 18, height: 18)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .help("Filter headings")
-                    .transition(.scale(scale: 0.6).combined(with: .opacity))
-                }
+        TOCPaneView(
+            headings: tocHeadings,
+            theme: themes.current,
+            selectedBlock: tocSelectedBlock,
+            onSelectHeading: { blockIndex in
+                pushSameDocSnapshot()
+                tocSelectedBlock = blockIndex
+                tocScrollTrigger = blockIndex
             }
-            .padding(.horizontal, 14)
-            .padding(.top, 14)
-            .padding(.bottom, 6)
-
-            if tocSearchVisible {
-                tocSearchField
-                    .padding(.horizontal, 10)
-                    .padding(.bottom, 6)
-                    .transition(.move(edge: .top).combined(with: .opacity))
-            }
-
-            if tocHeadings.isEmpty {
-                VStack(spacing: 8) {
-                    Spacer()
-                    Image(systemName: "list.bullet.indent")
-                        .font(.system(size: 24, weight: .light))
-                        .foregroundStyle(themes.current.tertiaryText)
-                    Text("No headings")
-                        .font(.system(size: 12))
-                        .foregroundStyle(themes.current.secondaryText)
-                    Spacer()
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if filteredTocHeadings.isEmpty {
-                VStack(spacing: 6) {
-                    Spacer()
-                    Text("No matches")
-                        .font(.system(size: 12))
-                        .foregroundStyle(themes.current.secondaryText)
-                    Spacer()
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 1) {
-                        ForEach(filteredTocHeadings) { heading in
-                            tocRow(heading)
-                        }
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                }
-            }
-        }
-    }
-
-    private var tocSearchField: some View {
-        HStack(spacing: 6) {
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: 11, weight: .regular))
-                .foregroundStyle(themes.current.secondaryText)
-            TextField("Filter headings", text: $tocSearchQuery)
-                .textFieldStyle(.plain)
-                .font(.system(size: 12))
-                .foregroundStyle(themes.current.text)
-                .focused($tocSearchFocused)
-                .onExitCommand { closeTocSearch() }
-            Button(action: closeTocSearch) {
-                Image(systemName: "xmark.circle.fill")
-                    .font(.system(size: 11))
-                    .foregroundStyle(themes.current.tertiaryText)
-            }
-            .buttonStyle(.plain)
-            .help("Close (esc)")
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 5)
-        .background(
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .fill(themes.current.text.opacity(tocSearchFocused ? 0.10 : 0.06))
         )
-        .overlay(
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .stroke(tocSearchFocused ? themes.current.accent.opacity(0.5) : Color.clear, lineWidth: 1)
-        )
-    }
-
-    private func closeTocSearch() {
-        tocSearchQuery = ""
-        tocSearchFocused = false
-        withAnimation(.easeOut(duration: 0.20)) {
-            tocSearchVisible = false
-        }
     }
 
     // MARK: - Bookmarks pane
@@ -1913,52 +1788,6 @@ struct ContentView: View {
         )
     }
 
-    private func tocRow(_ heading: TOCHeading) -> some View {
-        let isCurrent = tocSelectedBlock == heading.blockIndex
-        let isHovered = hoveredHeading == heading.blockIndex
-        let leadingIndent: CGFloat = CGFloat(heading.level - 1) * 14
-        let theme = themes.current
-        let foreground: Color = {
-            if isCurrent { return theme.background }
-            return heading.level == 1 ? theme.text : theme.secondaryText
-        }()
-        let rowBackground: Color = {
-            if isCurrent { return theme.accent }
-            if isHovered { return theme.text.opacity(0.08) }
-            return .clear
-        }()
-
-        return Button {
-            // Treat a TOC click like a same-doc fragment click: push a
-            // snapshot of where we were so ⌘← can scroll back.
-            pushSameDocSnapshot()
-            tocSelectedBlock = heading.blockIndex
-            tocScrollTrigger = heading.blockIndex
-        } label: {
-            HStack(spacing: 0) {
-                Spacer().frame(width: leadingIndent)
-                Text(heading.text)
-                    .font(.system(size: 12, weight: heading.level == 1 ? .semibold : .regular))
-                    .foregroundStyle(foreground)
-                    .lineLimit(2)
-                    .multilineTextAlignment(.leading)
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: 4)
-                    .fill(rowBackground)
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 4))
-        }
-        .buttonStyle(.plain)
-        .onHover { inside in
-            hoveredHeading = inside ? heading.blockIndex : nil
-        }
-    }
-
     // MARK: - Find Bar
 
     private var findBar: some View {
@@ -2021,34 +1850,6 @@ struct ContentView: View {
         .frame(maxWidth: 380)
         .onChange(of: query) { _ in
             recomputeMatches()
-        }
-    }
-
-    /// Renders one markdown block. If find is active and the block contains
-    /// a hit AND the block's structure is one we can losslessly re-render
-    /// inline (paragraph / heading / list / blockquote — i.e. not code or
-    /// table), swap MarkdownUI for an AttributedString-based Text so we
-    /// can paint a yellow highlight on the matched substrings themselves.
-    /// Other blocks keep MarkdownUI's full rendering and rely on the
-    /// block-level tint for find feedback.
-    @ViewBuilder
-    private func blockView(block: String, idx: Int) -> some View {
-        if shouldInlineHighlight(block: block, idx: idx) {
-            // Find-highlight path: render straight punctuation. Smartening
-            // here would shift character offsets and misalign the yellow
-            // highlight ranges (which were computed against rawMarkdown).
-            // The mismatch only surfaces while find is active in matched
-            // blocks; everything else still gets smart typography.
-            Text(highlightedAttributedString(for: block, idx: idx))
-                .frame(maxWidth: .infinity, alignment: .leading)
-        } else {
-            Markdown(smartTypographyEnabled ? smartenMarkdown(block) : block)
-                .markdownTheme(themes.current.markdownTheme(scale: themes.fontScale))
-                .markdownCodeSyntaxHighlighter(.mdv(theme: themes.current))
-                .markdownImageProvider(LocalImageProvider(
-                    baseURL: currentDocumentDirectory,
-                    loadRemoteImages: loadRemoteImages
-                ))
         }
     }
 
@@ -2249,85 +2050,16 @@ struct ContentView: View {
         return out
     }
 
-    private func shouldInlineHighlight(block: String, idx: Int) -> Bool {
-        guard isSearching, !query.isEmpty else { return false }
-        guard matches.contains(where: { $0.blockIndex == idx }) else { return false }
-        let trimmed = block.trimmingCharacters(in: .whitespaces)
-        if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") { return false }
-        // Crude table detection: header row of pipes followed by an alignment row.
-        let lines = trimmed.split(separator: "\n", omittingEmptySubsequences: false)
-        if lines.count >= 2,
-           lines[0].contains("|"),
-           lines[1].allSatisfy({ "-:| ".contains($0) }) {
-            return false
-        }
-        // Inline-highlight strips block markers and renders via Text, which
-        // doesn't render embedded images. Defer to MarkdownUI for any block
-        // containing an image so the image survives — the user still gets
-        // the block-level yellow tint as a find affordance.
-        if trimmed.contains("![") { return false }
-        return true
-    }
-
-    private func highlightedAttributedString(for block: String, idx: Int) -> AttributedString {
-        let theme = themes.current
-        let isCurrentBlock = matches.indices.contains(currentMatchIndex)
-                          && matches[currentMatchIndex].blockIndex == idx
-
-        // Strip block-level markers per line so the inline render reads
-        // cleanly. Lists keep a literal bullet so the user sees the list
-        // shape; headings/blockquotes/numbered lists drop the marker.
-        let cleaned = block.components(separatedBy: "\n").map { line -> String in
-            var l = line
-            l = l.replacingOccurrences(of: #"^#{1,6}\s+"#, with: "", options: .regularExpression)
-            l = l.replacingOccurrences(of: #"^>\s?"#, with: "", options: .regularExpression)
-            l = l.replacingOccurrences(of: #"^[-*+]\s+"#, with: "• ", options: .regularExpression)
-            l = l.replacingOccurrences(of: #"^\d+\.\s+"#, with: "", options: .regularExpression)
-            return l
-        }.joined(separator: "\n")
-
-        var attr: AttributedString
-        do {
-            attr = try AttributedString(
-                markdown: cleaned,
-                options: AttributedString.MarkdownParsingOptions(
-                    allowsExtendedAttributes: true,
-                    interpretedSyntax: .inlineOnlyPreservingWhitespace
-                )
-            )
-        } catch {
-            attr = AttributedString(cleaned)
-        }
-        attr.foregroundColor = NSColor(theme.text)
-
-        // Highlight each occurrence of the query. Current-match block gets
-        // a stronger yellow so the navigation focus is obvious.
-        let alpha = isCurrentBlock ? 0.55 : 0.32
-        let highlight = NSColor.systemYellow.withAlphaComponent(alpha)
-        var cursor = attr.startIndex
-        while cursor < attr.endIndex,
-              let range = attr[cursor...].range(of: query, options: .caseInsensitive) {
-            attr[range].backgroundColor = highlight
-            cursor = range.upperBound
-        }
-        return attr
-    }
-
     private func recomputeMatches() {
         guard !query.isEmpty else {
             matches = []
+            matchingBlockIndices = []
             currentMatchIndex = 0
             return
         }
-        var found: [SearchMatch] = []
-        for (i, block) in blocks.enumerated() {
-            var searchRange = block.startIndex..<block.endIndex
-            while let r = block.range(of: query, options: .caseInsensitive, range: searchRange) {
-                found.append(SearchMatch(blockIndex: i))
-                searchRange = r.upperBound..<block.endIndex
-            }
-        }
+        let (found, blockSet) = fastSearchMatches(in: blocks, query: query)
         matches = found
+        matchingBlockIndices = blockSet
         currentMatchIndex = 0
     }
 
@@ -2346,6 +2078,7 @@ struct ContentView: View {
         }
         query = ""
         matches = []
+        matchingBlockIndices = []
         currentMatchIndex = 0
     }
 
@@ -2357,26 +2090,6 @@ struct ContentView: View {
     private func previousMatch() {
         guard !matches.isEmpty else { return }
         currentMatchIndex = (currentMatchIndex - 1 + matches.count) % matches.count
-    }
-
-    private func highlightColor(forBlock idx: Int) -> Color {
-        guard isSearching, !matches.isEmpty else { return .clear }
-        let isCurrent = matches.indices.contains(currentMatchIndex)
-            && matches[currentMatchIndex].blockIndex == idx
-        if isCurrent { return Color.yellow.opacity(0.35) }
-        if matches.contains(where: { $0.blockIndex == idx }) {
-            return Color.yellow.opacity(0.12)
-        }
-        return .clear
-    }
-
-    /// Background fill for a markdown block. Find highlights win over hover so
-    /// search-in-progress feedback isn't drowned out by mouse position.
-    private func blockBackground(forBlock idx: Int) -> Color {
-        let find = highlightColor(forBlock: idx)
-        if find != .clear { return find }
-        if hoveredBlock == idx { return themes.current.accent.opacity(0.07) }
-        return .clear
     }
 
     private func scrollToCurrentMatch(proxy: ScrollViewProxy) {
@@ -2534,7 +2247,7 @@ struct ContentView: View {
     /// Index of the topmost block currently visible in the markdown viewport.
     /// Falls back to 0 if nothing has reported visible yet.
     private var topVisibleBlock: Int {
-        visibleBlocks.min() ?? 0
+        visibleBlocksTracker.topBlock
     }
 
     /// Compute a human-readable title for a block: nearest preceding ATX heading
@@ -2584,7 +2297,7 @@ struct ContentView: View {
         // highlight is the "you'll bookmark here" indicator; if no block is
         // hovered (e.g. user pressed ⌘D from a non-mouse path), fall back to
         // the topmost-visible block.
-        let block = hoveredBlock ?? topVisibleBlock
+        let block = hoveredBlockTracker.current ?? topVisibleBlock
         let docBlocks = blocks
         let fp = (block < docBlocks.count) ? bookmarkFingerprint(forBlock: docBlocks[block]) : ""
         let added = bookmarks.add(
@@ -2674,7 +2387,7 @@ struct ContentView: View {
     /// ⇧⌘0: capture current spot as the placeholder. Overwrites any prior value.
     private func setPlaceholder() {
         guard let entry = selectedEntry else { return }
-        let block = hoveredBlock ?? topVisibleBlock
+        let block = hoveredBlockTracker.current ?? topVisibleBlock
         let docBlocks = blocks
         let fp = (block < docBlocks.count) ? bookmarkFingerprint(forBlock: docBlocks[block]) : ""
         placeholder = PlaceholderAnchor(
@@ -2788,21 +2501,28 @@ struct ContentView: View {
 /// scroll tick reads `blocks`/`tocHeadings` in O(1) instead of re-splitting
 /// the whole raw string per visible row.
 fileprivate struct ParsedDocument: Equatable {
+    private static var nextVersion: Int = 1
+
+    let version: Int
     let raw: String
     let blocks: [String]
     let tocHeadings: [ContentView.TOCHeading]
 
-    static let empty = ParsedDocument(raw: "", blocks: [], tocHeadings: [])
+    static let empty = ParsedDocument(version: 0, raw: "", blocks: [], tocHeadings: [])
 
-    private init(raw: String, blocks: [String], tocHeadings: [ContentView.TOCHeading]) {
+    private init(version: Int, raw: String, blocks: [String], tocHeadings: [ContentView.TOCHeading]) {
+        self.version = version
         self.raw = raw
         self.blocks = blocks
         self.tocHeadings = tocHeadings
     }
 
     init(raw: String) {
+        let v = Self.nextVersion
+        Self.nextVersion &+= 1
         let blocks = Self.parseBlocks(raw)
         self.init(
+            version: v,
             raw: raw,
             blocks: blocks,
             tocHeadings: Self.parseTOC(blocks: blocks)
@@ -2812,7 +2532,7 @@ fileprivate struct ParsedDocument: Equatable {
     // `blocks` and `tocHeadings` are pure functions of `raw`, so equality
     // on `raw` alone is sufficient and avoids walking two arrays.
     static func == (lhs: ParsedDocument, rhs: ParsedDocument) -> Bool {
-        lhs.raw == rhs.raw
+        lhs.version == rhs.version && lhs.raw == rhs.raw
     }
 
     private static func parseBlocks(_ raw: String) -> [String] {
@@ -2891,23 +2611,47 @@ fileprivate struct ParsedDocument: Equatable {
     }
 }
 
-fileprivate func stripInlineMarkdown(_ s: String) -> String {
+fileprivate enum InlineStripRegexes {
+    static let trailingHashes = try! NSRegularExpression(pattern: #"\s+#+\s*$"#)
+    static let bareStar = try! NSRegularExpression(pattern: #"(?<!\\)\*"#)
+    static let bareUnderscore = try! NSRegularExpression(pattern: #"(?<![A-Za-z0-9])_(?=[^_]+_)"#)
+    static let link = try! NSRegularExpression(pattern: #"\[([^\]]+)\]\([^)]+\)"#)
+}
+
+func stripInlineMarkdown(_ s: String) -> String {
+    // Fast path for plain headings without markdown inline syntax
+    let needsWork = s.utf8.contains { b in
+        b == 0x23 || b == 0x2A || b == 0x5F || b == 0x60 || b == 0x5B
+    }
+    if !needsWork {
+        return s.trimmingCharacters(in: .whitespaces)
+    }
     var out = s
-    // Trailing #'s of ATX headings
-    out = out.replacingOccurrences(of: #"\s+#+\s*$"#, with: "", options: .regularExpression)
-    // Inline code / bold / italic markers
-    out = out.replacingOccurrences(of: "**", with: "")
-    out = out.replacingOccurrences(of: "__", with: "")
-    out = out.replacingOccurrences(of: "`", with: "")
-    // Bare * and _ around words (single-char emphasis)
-    out = out.replacingOccurrences(of: #"(?<!\\)\*"#, with: "", options: .regularExpression)
-    out = out.replacingOccurrences(of: #"(?<![A-Za-z0-9])_(?=[^_]+_)"#, with: "", options: .regularExpression)
-    // Markdown links [text](url) → text
-    out = out.replacingOccurrences(
-        of: #"\[([^\]]+)\]\([^)]+\)"#,
-        with: "$1",
-        options: .regularExpression
-    )
+    if out.utf8.contains(0x23) {
+        let r = NSRange(location: 0, length: (out as NSString).length)
+        out = InlineStripRegexes.trailingHashes.stringByReplacingMatches(in: out, range: r, withTemplate: "")
+    }
+    if out.utf8.contains(0x2A) {
+        out = out.replacingOccurrences(of: "**", with: "")
+        if out.utf8.contains(0x2A) {
+            let r = NSRange(location: 0, length: (out as NSString).length)
+            out = InlineStripRegexes.bareStar.stringByReplacingMatches(in: out, range: r, withTemplate: "")
+        }
+    }
+    if out.utf8.contains(0x5F) {
+        out = out.replacingOccurrences(of: "__", with: "")
+        if out.utf8.contains(0x5F) {
+            let r = NSRange(location: 0, length: (out as NSString).length)
+            out = InlineStripRegexes.bareUnderscore.stringByReplacingMatches(in: out, range: r, withTemplate: "")
+        }
+    }
+    if out.utf8.contains(0x60) {
+        out = out.replacingOccurrences(of: "`", with: "")
+    }
+    if out.utf8.contains(0x5B) {
+        let r = NSRange(location: 0, length: (out as NSString).length)
+        out = InlineStripRegexes.link.stringByReplacingMatches(in: out, range: r, withTemplate: "$1")
+    }
     return out.trimmingCharacters(in: .whitespaces)
 }
 
@@ -3021,11 +2765,7 @@ struct WindowAccessor: NSViewRepresentable {
         return view
     }
 
-    func updateNSView(_ nsView: NSView, context: Context) {
-        DispatchQueue.main.async {
-            if let window = nsView.window { onWindow(window) }
-        }
-    }
+    func updateNSView(_ nsView: NSView, context: Context) {}
 }
 
 // MARK: - Notification handlers
@@ -3476,3 +3216,635 @@ struct RemoteImageView: View {
     }
 }
 
+
+// MARK: - Isolated viewport & TOC helpers
+
+fileprivate final class VisibleBlocksTracker {
+    var blocks: Set<Int> = []
+    var topBlock: Int { blocks.min() ?? 0 }
+}
+
+fileprivate final class HoveredBlockTracker {
+    var current: Int? = nil
+    private var listeners: [Int: (Bool) -> Void] = [:]
+
+    func register(_ idx: Int, listener: @escaping (Bool) -> Void) {
+        listeners[idx] = listener
+    }
+
+    func unregister(_ idx: Int) {
+        listeners.removeValue(forKey: idx)
+        if current == idx {
+            current = nil
+        }
+    }
+
+    func setHovered(_ idx: Int?) {
+        let prev = current
+        guard prev != idx else { return }
+        current = idx
+        if let prev { listeners[prev]?(false) }
+        if let idx { listeners[idx]?(true) }
+    }
+}
+
+/// Process-wide cache of pre-parsed `MarkdownContent` values keyed by
+/// `(block, smartTypography)`. Avoids re-running `smartenMarkdown` + `cmark-gfm`
+/// when blocks scroll back into view, on theme switches, or on history revisits.
+fileprivate final class MarkdownContentCache {
+    static let shared = MarkdownContentCache()
+
+    private struct Key: Hashable {
+        let block: String
+        let smartTypography: Bool
+    }
+
+    private var store: [Key: MarkdownContent] = [:]
+    private let limit = 2048
+
+    func content(for block: String, smartTypography: Bool) -> MarkdownContent {
+        let key = Key(block: block, smartTypography: smartTypography)
+        if let cached = store[key] {
+            return cached
+        }
+        let prepared = smartTypography ? smartenMarkdown(block) : block
+        let parsed = MarkdownContent(prepared)
+        if store.count >= limit {
+            store.removeAll(keepingCapacity: true)
+        }
+        store[key] = parsed
+        return parsed
+    }
+}
+
+/// Equatable wrapper around `Markdown(...)` so local row state changes
+/// (like hover) do not trigger MarkdownUI re-parsing or subtree diffing.
+fileprivate struct RenderedMarkdownBlock: View, Equatable {
+    let block: String
+    let smartTypography: Bool
+    let themeID: String
+    let fontScale: Double
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.block == rhs.block
+            && lhs.smartTypography == rhs.smartTypography
+            && lhs.themeID == rhs.themeID
+            && lhs.fontScale == rhs.fontScale
+    }
+
+    var body: some View {
+        Markdown(MarkdownContentCache.shared.content(for: block, smartTypography: smartTypography))
+    }
+}
+
+/// Isolated per-block row view. Hover state stays strictly local to this row,
+/// and `Equatable` conformance lets SwiftUI skip unchanged blocks when find
+/// matches or unrelated parent state changes.
+fileprivate struct MarkdownBlockRow: View, Equatable {
+    let block: String
+    let idx: Int
+    let smartTypography: Bool
+    let theme: MDVTheme
+    let fontScale: Double
+    let isMatch: Bool
+    let isCurrentMatch: Bool
+    let activeQuery: String
+    let visibleTracker: VisibleBlocksTracker
+    let hoverTracker: HoveredBlockTracker
+
+    @State private var isHovered: Bool = false
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.idx == rhs.idx
+            && lhs.block == rhs.block
+            && lhs.smartTypography == rhs.smartTypography
+            && lhs.theme.id == rhs.theme.id
+            && lhs.fontScale == rhs.fontScale
+            && lhs.isMatch == rhs.isMatch
+            && lhs.isCurrentMatch == rhs.isCurrentMatch
+            && lhs.activeQuery == rhs.activeQuery
+    }
+
+    private var highlightColor: Color {
+        if isCurrentMatch { return Color.yellow.opacity(0.35) }
+        if isMatch { return Color.yellow.opacity(0.12) }
+        return .clear
+    }
+
+    private var rowBackground: Color {
+        if highlightColor != .clear { return highlightColor }
+        if isHovered { return theme.accent.opacity(0.07) }
+        return .clear
+    }
+
+    var body: some View {
+        blockContent
+            .textSelection(.enabled)
+            .background(DocumentSelectionBlock(index: idx))
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(
+                RoundedRectangle(cornerRadius: 4)
+                    .fill(rowBackground)
+                    .animation(.easeOut(duration: 0.18), value: isCurrentMatch)
+                    .animation(.easeOut(duration: 0.18), value: isMatch)
+                    .animation(.easeOut(duration: 0.12), value: isHovered)
+            )
+            .overlay(alignment: .leading) {
+                if isHovered && highlightColor == .clear {
+                    Rectangle()
+                        .fill(theme.accent)
+                        .frame(width: 2)
+                        .padding(.vertical, 1)
+                        .transition(.opacity)
+                }
+            }
+            .contentShape(Rectangle())
+            .onAppear {
+                visibleTracker.blocks.insert(idx)
+                hoverTracker.register(idx) { hovered in
+                    if isHovered != hovered { isHovered = hovered }
+                }
+                if hoverTracker.current == idx && !isHovered {
+                    isHovered = true
+                }
+            }
+            .onDisappear {
+                visibleTracker.blocks.remove(idx)
+                hoverTracker.unregister(idx)
+                if isHovered { isHovered = false }
+            }
+            .onHover { inside in
+                if inside {
+                    hoverTracker.setHovered(idx)
+                } else if hoverTracker.current == idx {
+                    hoverTracker.setHovered(nil)
+                } else if isHovered {
+                    isHovered = false
+                }
+            }
+    }
+
+    @ViewBuilder
+    private var blockContent: some View {
+        if shouldInlineHighlight {
+            Text(highlightedAttributedString)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            RenderedMarkdownBlock(
+                block: block,
+                smartTypography: smartTypography,
+                themeID: theme.id,
+                fontScale: fontScale
+            )
+            .equatable()
+        }
+    }
+
+    private var shouldInlineHighlight: Bool {
+        guard isMatch, !activeQuery.isEmpty else { return false }
+        let trimmed = block.trimmingCharacters(in: .whitespaces)
+        if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") { return false }
+        let lines = trimmed.split(separator: "\n", omittingEmptySubsequences: false)
+        if lines.count >= 2,
+           lines[0].contains("|"),
+           lines[1].allSatisfy({ "-:| ".contains($0) }) {
+            return false
+        }
+        if trimmed.contains("![") { return false }
+        return true
+    }
+
+    private var highlightedAttributedString: AttributedString {
+        let cleaned = block.split(separator: "\n", omittingEmptySubsequences: false).map { rawLine -> String in
+            stripBlockMarkerPrefix(rawLine)
+        }.joined(separator: "\n")
+
+        var attr: AttributedString
+        do {
+            attr = try AttributedString(
+                markdown: cleaned,
+                options: AttributedString.MarkdownParsingOptions(
+                    allowsExtendedAttributes: true,
+                    interpretedSyntax: .inlineOnlyPreservingWhitespace
+                )
+            )
+        } catch {
+            attr = AttributedString(cleaned)
+        }
+        attr.foregroundColor = NSColor(theme.text)
+
+        let alpha = isCurrentMatch ? 0.55 : 0.32
+        let highlight = NSColor.systemYellow.withAlphaComponent(alpha)
+        let plain = String(attr.characters)
+        if activeQuery.utf8.allSatisfy({ $0 < 0x80 }) {
+            let needle = activeQuery.utf8.map(asciiLower)
+            let byteRanges = findASCIICaseInsensitiveByteRanges(in: plain, lowerNeedle: needle)
+            let utf8 = plain.utf8
+            for br in byteRanges {
+                let lo = utf8.index(utf8.startIndex, offsetBy: br.lowerBound)
+                let hi = utf8.index(utf8.startIndex, offsetBy: br.upperBound)
+                if let aLo = AttributedString.Index(lo, within: attr),
+                   let aHi = AttributedString.Index(hi, within: attr) {
+                    attr[aLo..<aHi].backgroundColor = highlight
+                }
+            }
+        } else {
+            var cursor = attr.startIndex
+            while cursor < attr.endIndex,
+                  let range = attr[cursor...].range(of: activeQuery, options: .caseInsensitive) {
+                attr[range].backgroundColor = highlight
+                cursor = range.upperBound
+            }
+        }
+        return attr
+    }
+}
+
+/// Isolated Table of Contents pane. Owns its own search query and hover state
+/// so typing in the TOC filter or hovering headings never invalidates the
+/// document viewer in `ContentView`.
+fileprivate struct TOCPaneView: View {
+    let headings: [ContentView.TOCHeading]
+    let theme: MDVTheme
+    let selectedBlock: Int?
+    let onSelectHeading: (Int) -> Void
+
+    @State private var searchQuery: String = ""
+    @State private var searchVisible: Bool = false
+    @State private var hoveredHeading: Int? = nil
+    @FocusState private var searchFocused: Bool
+
+    private var filteredHeadings: [ContentView.TOCHeading] {
+        let q = searchQuery.trimmingCharacters(in: .whitespaces)
+        guard !q.isEmpty else { return headings }
+        if q.utf8.allSatisfy({ $0 < 0x80 }) {
+            let needle = q.utf8.map(asciiLower)
+            return headings.filter { h in
+                if h.text.utf8.allSatisfy({ $0 < 0x80 }) {
+                    return containsASCIICaseInsensitive(in: h.text, lowerNeedle: needle)
+                }
+                return h.text.range(of: q, options: [.caseInsensitive, .diacriticInsensitive]) != nil
+            }
+        }
+        return headings.filter {
+            $0.text.range(of: q, options: [.caseInsensitive, .diacriticInsensitive]) != nil
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 0) {
+                Text("On this page")
+                    .font(.system(size: 11, weight: .semibold))
+                    .textCase(.uppercase)
+                    .tracking(0.6)
+                    .foregroundStyle(theme.tertiaryText)
+                Spacer()
+                if !searchVisible {
+                    Button {
+                        withAnimation(.easeOut(duration: 0.20)) {
+                            searchVisible = true
+                        }
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                            searchFocused = true
+                        }
+                    } label: {
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(theme.tertiaryText)
+                            .frame(width: 18, height: 18)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Filter headings")
+                    .transition(.scale(scale: 0.6).combined(with: .opacity))
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 14)
+            .padding(.bottom, 6)
+
+            if searchVisible {
+                searchField
+                    .padding(.horizontal, 10)
+                    .padding(.bottom, 6)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            }
+
+            if headings.isEmpty {
+                VStack(spacing: 8) {
+                    Spacer()
+                    Image(systemName: "list.bullet.indent")
+                        .font(.system(size: 24, weight: .light))
+                        .foregroundStyle(theme.tertiaryText)
+                    Text("No headings")
+                        .font(.system(size: 12))
+                        .foregroundStyle(theme.secondaryText)
+                    Spacer()
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if filteredHeadings.isEmpty {
+                VStack(spacing: 6) {
+                    Spacer()
+                    Text("No matches")
+                        .font(.system(size: 12))
+                        .foregroundStyle(theme.secondaryText)
+                    Spacer()
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 1) {
+                        ForEach(filteredHeadings) { heading in
+                            tocRow(heading)
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                }
+            }
+        }
+    }
+
+    private var searchField: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 11, weight: .regular))
+                .foregroundStyle(theme.secondaryText)
+            TextField("Filter headings", text: $searchQuery)
+                .textFieldStyle(.plain)
+                .font(.system(size: 12))
+                .foregroundStyle(theme.text)
+                .focused($searchFocused)
+                .onExitCommand { closeSearch() }
+            Button(action: closeSearch) {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(theme.tertiaryText)
+            }
+            .buttonStyle(.plain)
+            .help("Close (esc)")
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(theme.text.opacity(searchFocused ? 0.10 : 0.06))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .stroke(searchFocused ? theme.accent.opacity(0.5) : Color.clear, lineWidth: 1)
+        )
+    }
+
+    private func closeSearch() {
+        searchQuery = ""
+        searchFocused = false
+        withAnimation(.easeOut(duration: 0.20)) {
+            searchVisible = false
+        }
+    }
+
+    private func tocRow(_ heading: ContentView.TOCHeading) -> some View {
+        let isCurrent = selectedBlock == heading.blockIndex
+        let isHovered = hoveredHeading == heading.blockIndex
+        let leadingIndent: CGFloat = CGFloat(heading.level - 1) * 14
+        let foreground: Color = {
+            if isCurrent { return theme.background }
+            return heading.level == 1 ? theme.text : theme.secondaryText
+        }()
+        let rowBackground: Color = {
+            if isCurrent { return theme.accent }
+            if isHovered { return theme.text.opacity(0.08) }
+            return .clear
+        }()
+
+        return Button {
+            onSelectHeading(heading.blockIndex)
+        } label: {
+            HStack(spacing: 0) {
+                Spacer().frame(width: leadingIndent)
+                Text(heading.text)
+                    .font(.system(size: 12, weight: heading.level == 1 ? .semibold : .regular))
+                    .foregroundStyle(foreground)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 4)
+                    .fill(rowBackground)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 4))
+        }
+        .buttonStyle(.plain)
+        .onHover { inside in
+            hoveredHeading = inside ? heading.blockIndex : nil
+        }
+    }
+}
+
+// MARK: - Fast UTF-8 case-insensitive search helpers
+
+@inline(__always)
+fileprivate func asciiLower(_ b: UInt8) -> UInt8 {
+    (b >= 65 && b <= 90) ? (b &+ 32) : b
+}
+
+fileprivate func findASCIICaseInsensitiveByteRanges(in haystack: String, lowerNeedle: [UInt8]) -> [Range<Int>] {
+    let nLen = lowerNeedle.count
+    guard nLen > 0 else { return [] }
+    let firstLower = lowerNeedle[0]
+    let firstUpper = (firstLower >= 97 && firstLower <= 122) ? (firstLower &- 32) : firstLower
+
+    var ranges: [Range<Int>] = []
+    var s = haystack
+    s.withUTF8 { buf in
+        let count = buf.count
+        guard count >= nLen else { return }
+        let limit = count - nLen
+        var i = 0
+        while i <= limit {
+            let b = buf[i]
+            if b == firstLower || b == firstUpper {
+                var matched = true
+                var j = 1
+                while j < nLen {
+                    if asciiLower(buf[i &+ j]) != lowerNeedle[j] {
+                        matched = false
+                        break
+                    }
+                    j &+= 1
+                }
+                if matched {
+                    ranges.append(i..<(i &+ nLen))
+                    i &+= nLen
+                    continue
+                }
+            }
+            i &+= 1
+        }
+    }
+    return ranges
+}
+
+fileprivate func countASCIICaseInsensitiveMatches(in haystack: String, lowerNeedle: [UInt8]) -> Int {
+    let nLen = lowerNeedle.count
+    guard nLen > 0 else { return 0 }
+    let firstLower = lowerNeedle[0]
+    let firstUpper = (firstLower >= 97 && firstLower <= 122) ? (firstLower &- 32) : firstLower
+
+    var total = 0
+    var s = haystack
+    s.withUTF8 { buf in
+        let count = buf.count
+        guard count >= nLen else { return }
+        let limit = count - nLen
+        var i = 0
+        while i <= limit {
+            let b = buf[i]
+            if b == firstLower || b == firstUpper {
+                var matched = true
+                var j = 1
+                while j < nLen {
+                    if asciiLower(buf[i &+ j]) != lowerNeedle[j] {
+                        matched = false
+                        break
+                    }
+                    j &+= 1
+                }
+                if matched {
+                    total &+= 1
+                    i &+= nLen
+                    continue
+                }
+            }
+            i &+= 1
+        }
+    }
+    return total
+}
+
+fileprivate func containsASCIICaseInsensitive(in haystack: String, lowerNeedle: [UInt8]) -> Bool {
+    let nLen = lowerNeedle.count
+    guard nLen > 0 else { return true }
+    let firstLower = lowerNeedle[0]
+    let firstUpper = (firstLower >= 97 && firstLower <= 122) ? (firstLower &- 32) : firstLower
+
+    var found = false
+    var s = haystack
+    s.withUTF8 { buf in
+        let count = buf.count
+        guard count >= nLen else { return }
+        let limit = count - nLen
+        var i = 0
+        while i <= limit {
+            let b = buf[i]
+            if b == firstLower || b == firstUpper {
+                var matched = true
+                var j = 1
+                while j < nLen {
+                    if asciiLower(buf[i &+ j]) != lowerNeedle[j] {
+                        matched = false
+                        break
+                    }
+                    j &+= 1
+                }
+                if matched {
+                    found = true
+                    return
+                }
+            }
+            i &+= 1
+        }
+    }
+    return found
+}
+
+func fastSearchMatches(in blocks: [String], query: String) -> ([ContentView.SearchMatch], Set<Int>) {
+    guard !query.isEmpty else { return ([], []) }
+    var found: [ContentView.SearchMatch] = []
+    var blockSet = Set<Int>()
+    if query.utf8.allSatisfy({ $0 < 0x80 }) {
+        let lowerNeedle = query.utf8.map(asciiLower)
+        for (i, block) in blocks.enumerated() {
+            let c = countASCIICaseInsensitiveMatches(in: block, lowerNeedle: lowerNeedle)
+            if c > 0 {
+                blockSet.insert(i)
+                for _ in 0..<c {
+                    found.append(ContentView.SearchMatch(blockIndex: i))
+                }
+            }
+        }
+    } else {
+        for (i, block) in blocks.enumerated() {
+            var searchRange = block.startIndex..<block.endIndex
+            while let r = block.range(of: query, options: .caseInsensitive, range: searchRange) {
+                found.append(ContentView.SearchMatch(blockIndex: i))
+                blockSet.insert(i)
+                searchRange = r.upperBound..<block.endIndex
+            }
+        }
+    }
+    return (found, blockSet)
+}
+
+func stripBlockMarkerPrefix(_ line: Substring) -> String {
+    var s = line
+    // ^#{1,6}\s+
+    if s.first == "#" {
+        var idx = s.startIndex
+        var hashes = 0
+        while idx < s.endIndex && s[idx] == "#" && hashes < 6 {
+            idx = s.index(after: idx)
+            hashes += 1
+        }
+        if hashes > 0 && idx < s.endIndex && s[idx].isWhitespace {
+            while idx < s.endIndex && s[idx].isWhitespace {
+                idx = s.index(after: idx)
+            }
+            s = s[idx...]
+        }
+    }
+    // ^>\s?
+    if s.first == ">" {
+        var idx = s.index(after: s.startIndex)
+        if idx < s.endIndex && s[idx].isWhitespace {
+            idx = s.index(after: idx)
+        }
+        s = s[idx...]
+    }
+    // ^[-*+]\s+
+    if let f = s.first, (f == "-" || f == "*" || f == "+") {
+        let after = s.index(after: s.startIndex)
+        if after < s.endIndex && s[after].isWhitespace {
+            var idx = after
+            while idx < s.endIndex && s[idx].isWhitespace {
+                idx = s.index(after: idx)
+            }
+            return "• " + s[idx...]
+        }
+    }
+    // ^\d+\.\s+
+    if let f = s.first, f.isASCII && f.isNumber {
+        var idx = s.startIndex
+        while idx < s.endIndex && s[idx].isASCII && s[idx].isNumber {
+            idx = s.index(after: idx)
+        }
+        if idx < s.endIndex && s[idx] == "." {
+            let afterDot = s.index(after: idx)
+            if afterDot < s.endIndex && s[afterDot].isWhitespace {
+                var ws = afterDot
+                while ws < s.endIndex && s[ws].isWhitespace {
+                    ws = s.index(after: ws)
+                }
+                s = s[ws...]
+            }
+        }
+    }
+    return String(s)
+}

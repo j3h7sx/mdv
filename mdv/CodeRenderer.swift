@@ -64,6 +64,7 @@ final class CodeRenderer {
     private let lock = NSLock()
     private var languages: [SupportedLanguage: Language] = [:]
     private var queries: [SupportedLanguage: Query?] = [:]  // nil sentinel: tried + failed; don't retry
+    private var parsers: [SupportedLanguage: Parser] = [:]
 
     private struct CacheKey: Hashable {
         let lang: SupportedLanguage?     // nil → unknown / no grammar
@@ -71,7 +72,7 @@ final class CodeRenderer {
         let codeHash: Int
     }
     private var cache: [CacheKey: AttributedString] = [:]
-    private let cacheLimit = 256
+    private let cacheLimit = 1024
 
     /// Render a fenced code block. Always returns *something* — a plain
     /// monospaced AttributedString in theme `plain` color if no grammar
@@ -126,7 +127,104 @@ final class CodeRenderer {
         return q
     }
 
+    private func tsParser(for lang: SupportedLanguage, language: Language) -> Parser? {
+        if let cached = parsers[lang] {
+            cached.reset()
+            return cached
+        }
+        let p = Parser()
+        do {
+            try p.setLanguage(language)
+        } catch {
+            return nil
+        }
+        parsers[lang] = p
+        return p
+    }
+
     // MARK: - Rendering
+
+    private struct ResolvedNSCodePalette {
+        let plain: NSColor
+        let keyword: NSColor
+        let string: NSColor
+        let number: NSColor
+        let comment: NSColor
+        let type: NSColor
+        let function: NSColor
+        let attribute: NSColor
+        let variable: NSColor
+        let constant: NSColor
+        let operatorColor: NSColor
+
+        init(_ p: CodePalette) {
+            self.plain = NSColor(p.plain)
+            self.keyword = NSColor(p.keyword)
+            self.string = NSColor(p.string)
+            self.number = NSColor(p.number)
+            self.comment = NSColor(p.comment)
+            self.type = NSColor(p.type)
+            self.function = NSColor(p.function)
+            self.attribute = NSColor(p.attribute)
+            self.variable = NSColor(p.variable)
+            self.constant = NSColor(p.constant)
+            self.operatorColor = NSColor(p.operatorColor)
+        }
+
+        func color(forCaptureName name: String) -> NSColor {
+            if let direct = colorForExact(name) { return direct }
+            var end = name.endIndex
+            while let dot = name[..<end].lastIndex(of: ".") {
+                if let c = colorForExact(name[..<dot]) { return c }
+                end = dot
+            }
+            return plain
+        }
+
+        private func colorForExact<S: StringProtocol>(_ name: S) -> NSColor? {
+            switch name {
+            case "keyword",
+                 "keyword.control", "keyword.function", "keyword.operator",
+                 "keyword.return", "keyword.import", "keyword.export",
+                 "keyword.coroutine", "keyword.repeat", "keyword.conditional",
+                 "keyword.exception", "keyword.directive", "keyword.modifier",
+                 "keyword.storage", "keyword.type",
+                 "include", "conditional", "repeat", "exception":
+                return keyword
+            case "string",
+                 "string.special", "string.special.url", "string.regex",
+                 "string.escape", "string.documentation",
+                 "character", "character.special":
+                return string
+            case "number", "number.float", "float":
+                return number
+            case "comment", "comment.line", "comment.block",
+                 "comment.documentation":
+                return comment
+            case "type", "type.builtin", "type.definition", "type.qualifier",
+                 "storage.type", "storageclass", "class":
+                return type
+            case "function", "function.call", "function.method",
+                 "function.method.call", "function.macro", "function.builtin",
+                 "method", "constructor":
+                return function
+            case "attribute", "tag", "tag.attribute", "annotation",
+                 "decorator", "label":
+                return attribute
+            case "variable", "variable.parameter", "variable.builtin",
+                 "variable.member", "variable.other",
+                 "parameter", "field", "property":
+                return variable
+            case "constant", "constant.builtin", "constant.macro",
+                 "boolean":
+                return constant
+            case "operator", "punctuation.special", "punctuation.delimiter":
+                return operatorColor
+            default:
+                return nil
+            }
+        }
+    }
 
     private func plainAttributedString(code: String, palette: CodePalette, fontSize: CGFloat) -> AttributedString {
         let mono = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
@@ -144,18 +242,23 @@ final class CodeRenderer {
         fontSize: CGFloat
     ) -> AttributedString {
         let mono = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
-        let plainColor = NSColor(palette.plain)
+        let nsPalette = ResolvedNSCodePalette(palette)
 
         let nsAttr = NSMutableAttributedString(string: code)
-        let full = NSRange(location: 0, length: nsAttr.length)
+        let utf16Length = nsAttr.length
+        let full = NSRange(location: 0, length: utf16Length)
         nsAttr.addAttribute(.font, value: mono, range: full)
-        nsAttr.addAttribute(.foregroundColor, value: plainColor, range: full)
+        nsAttr.addAttribute(.foregroundColor, value: nsPalette.plain, range: full)
 
+        lock.lock()
         let lang = tsLanguage(for: language)
-        let parser = Parser()
-        do { try parser.setLanguage(lang) } catch { return AttributedString(nsAttr) }
-        guard let tree = parser.parse(code) else { return AttributedString(nsAttr) }
-        guard let query = tsQuery(for: language, language: lang) else { return AttributedString(nsAttr) }
+        guard let parser = tsParser(for: language, language: lang),
+              let tree = parser.parse(code),
+              let query = tsQuery(for: language, language: lang) else {
+            lock.unlock()
+            return AttributedString(nsAttr)
+        }
+        lock.unlock()
 
         let cursor = query.execute(in: tree)
         let highlights = cursor
@@ -163,37 +266,22 @@ final class CodeRenderer {
             .highlights()
 
         let italicMono = NSFontManager.shared.convert(mono, toHaveTrait: .italicFontMask)
-
+        nsAttr.beginEditing()
         for namedRange in highlights {
-            let byteStart = Int(namedRange.tsRange.bytes.lowerBound)
-            let byteEnd = Int(namedRange.tsRange.bytes.upperBound)
-            guard byteEnd >= byteStart,
-                  let nsRange = byteRangeToNSRange(byteStart..<byteEnd, in: code) else {
-                continue
-            }
-            let captureName = namedRange.nameComponents.first ?? ""
-            let color = NSColor(palette.color(forCaptureNameComponents: namedRange.nameComponents))
+            let lo = Int(namedRange.tsRange.bytes.lowerBound) / 2
+            let hi = Int(namedRange.tsRange.bytes.upperBound) / 2
+            guard lo >= 0, hi <= utf16Length, lo <= hi else { continue }
+            let nsRange = NSRange(location: lo, length: hi - lo)
+            let name = namedRange.name
+            let color = nsPalette.color(forCaptureName: name)
             nsAttr.addAttribute(.foregroundColor, value: color, range: nsRange)
-            if captureName == "comment" {
+            if name == "comment" || name.hasPrefix("comment.") {
                 nsAttr.addAttribute(.font, value: italicMono, range: nsRange)
             }
         }
+        nsAttr.endEditing()
 
         return AttributedString(nsAttr)
-    }
-
-    private func byteRangeToNSRange(_ byteRange: Range<Int>, in source: String) -> NSRange? {
-        // SwiftTreeSitter's `Parser.parse(_:)` encodes the source as UTF-16LE
-        // before handing it to tree-sitter, so the byte offsets returned in
-        // `TSRange.bytes` are UTF-16 *byte* offsets, not UTF-8. Each UTF-16
-        // code unit is two bytes (including surrogates which are also 2 each
-        // and span two units), so dividing by 2 gives a UTF-16 code-unit
-        // index — which is exactly what `NSRange` uses.
-        let lo = byteRange.lowerBound / 2
-        let hi = byteRange.upperBound / 2
-        let utf16Length = source.utf16.count
-        guard lo >= 0, hi <= utf16Length, lo <= hi else { return nil }
-        return NSRange(location: lo, length: hi - lo)
     }
 }
 

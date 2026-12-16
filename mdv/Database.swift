@@ -14,6 +14,8 @@ final class Database {
 
     private let queue = DispatchQueue(label: "com.mdv.app.db", qos: .utility)
     private var db: OpaquePointer?
+    private let scrollCacheLock = NSLock()
+    private var scrollCache: [String: ScrollPosition?] = [:]
 
     struct SearchHit: Identifiable, Hashable {
         let id = UUID()
@@ -325,6 +327,13 @@ final class Database {
     /// Look up the saved scroll anchor for `path`. Returns nil if the file
     /// has never been viewed (or was never scrolled past block 0).
     func loadScrollPosition(path: String) -> ScrollPosition? {
+        scrollCacheLock.lock()
+        if let cached = scrollCache[path] {
+            scrollCacheLock.unlock()
+            return cached
+        }
+        scrollCacheLock.unlock()
+
         guard let db = db else { return nil }
         var stmt: OpaquePointer?
         defer { sqlite3_finalize(stmt) }
@@ -332,47 +341,67 @@ final class Database {
             "SELECT block_index, block_fingerprint, file_mtime FROM scroll_positions WHERE path = ?;",
             -1, &stmt, nil) == SQLITE_OK else { return nil }
         sqlite3_bind_text(stmt, 1, path, -1, SQLITE_TRANSIENT)
-        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
-        let idx = Int(sqlite3_column_int64(stmt, 0))
-        let fp = sqlite3_column_text(stmt, 1).map { String(cString: $0) } ?? ""
-        let mtime = TimeInterval(sqlite3_column_int64(stmt, 2))
-        return ScrollPosition(blockIndex: idx, blockFingerprint: fp, fileMtime: mtime)
+        let result: ScrollPosition?
+        if sqlite3_step(stmt) == SQLITE_ROW {
+            let idx = Int(sqlite3_column_int64(stmt, 0))
+            let fp = sqlite3_column_text(stmt, 1).map { String(cString: $0) } ?? ""
+            let mtime = TimeInterval(sqlite3_column_int64(stmt, 2))
+            result = ScrollPosition(blockIndex: idx, blockFingerprint: fp, fileMtime: mtime)
+        } else {
+            result = nil
+        }
+        scrollCacheLock.lock()
+        scrollCache[path] = .some(result)
+        scrollCacheLock.unlock()
+        return result
     }
 
-    /// Persist (or overwrite) the saved scroll anchor for `path`. Stores the
-    /// file's mtime alongside the anchor so a later read can detect a stale
-    /// entry without rehashing content.
+    /// Persist (or overwrite) the saved scroll anchor for `path`. Updates the
+    /// in-memory cache immediately and writes to SQLite asynchronously so file
+    /// switching never blocks the main thread on disk I/O or mutex contention.
     func saveScrollPosition(path: String, blockIndex: Int, fingerprint: String, fileMtime: TimeInterval) {
-        guard let db = db else { return }
-        let now = Int64(Date().timeIntervalSince1970)
-        let mtimeI = Int64(fileMtime)
-        var stmt: OpaquePointer?
-        defer { sqlite3_finalize(stmt) }
-        let sql = """
-        INSERT INTO scroll_positions (path, block_index, block_fingerprint, updated_at, file_mtime)
-        VALUES (?, ?, ?, ?, ?)
-        ON CONFLICT(path) DO UPDATE SET
-            block_index       = excluded.block_index,
-            block_fingerprint = excluded.block_fingerprint,
-            updated_at        = excluded.updated_at,
-            file_mtime        = excluded.file_mtime;
-        """
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
-        sqlite3_bind_text(stmt, 1, path, -1, SQLITE_TRANSIENT)
-        sqlite3_bind_int64(stmt, 2, Int64(blockIndex))
-        sqlite3_bind_text(stmt, 3, fingerprint, -1, SQLITE_TRANSIENT)
-        sqlite3_bind_int64(stmt, 4, now)
-        sqlite3_bind_int64(stmt, 5, mtimeI)
-        _ = sqlite3_step(stmt)
+        let pos = ScrollPosition(blockIndex: blockIndex, blockFingerprint: fingerprint, fileMtime: fileMtime)
+        scrollCacheLock.lock()
+        scrollCache[path] = .some(pos)
+        scrollCacheLock.unlock()
+
+        queue.async { [weak self] in
+            guard let self, let db = self.db else { return }
+            let now = Int64(Date().timeIntervalSince1970)
+            let mtimeI = Int64(fileMtime)
+            var stmt: OpaquePointer?
+            defer { sqlite3_finalize(stmt) }
+            let sql = """
+            INSERT INTO scroll_positions (path, block_index, block_fingerprint, updated_at, file_mtime)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(path) DO UPDATE SET
+                block_index       = excluded.block_index,
+                block_fingerprint = excluded.block_fingerprint,
+                updated_at        = excluded.updated_at,
+                file_mtime        = excluded.file_mtime;
+            """
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
+            sqlite3_bind_text(stmt, 1, path, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_int64(stmt, 2, Int64(blockIndex))
+            sqlite3_bind_text(stmt, 3, fingerprint, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_int64(stmt, 4, now)
+            sqlite3_bind_int64(stmt, 5, mtimeI)
+            _ = sqlite3_step(stmt)
+        }
     }
 
     func clearScrollPosition(path: String) {
-        guard let db = db else { return }
-        var stmt: OpaquePointer?
-        defer { sqlite3_finalize(stmt) }
-        if sqlite3_prepare_v2(db, "DELETE FROM scroll_positions WHERE path = ?;", -1, &stmt, nil) == SQLITE_OK {
-            sqlite3_bind_text(stmt, 1, path, -1, SQLITE_TRANSIENT)
-            _ = sqlite3_step(stmt)
+        scrollCacheLock.lock()
+        scrollCache[path] = .some(nil)
+        scrollCacheLock.unlock()
+        queue.async { [weak self] in
+            guard let self, let db = self.db else { return }
+            var stmt: OpaquePointer?
+            defer { sqlite3_finalize(stmt) }
+            if sqlite3_prepare_v2(db, "DELETE FROM scroll_positions WHERE path = ?;", -1, &stmt, nil) == SQLITE_OK {
+                sqlite3_bind_text(stmt, 1, path, -1, SQLITE_TRANSIENT)
+                _ = sqlite3_step(stmt)
+            }
         }
     }
 
