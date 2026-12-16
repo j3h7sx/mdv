@@ -185,7 +185,12 @@ func resolveBookmarkAnchor(
 ) -> Int {
     guard !blocks.isEmpty else { return 0 }
     if !fingerprint.isEmpty {
-        for (i, block) in blocks.enumerated() {
+        // Fast path: when the file hasn't shifted, the stored index matches immediately in O(1).
+        if blocks.indices.contains(storedIndex),
+           bookmarkFingerprint(forBlock: blocks[storedIndex]) == fingerprint {
+            return storedIndex
+        }
+        for (i, block) in blocks.enumerated() where i != storedIndex {
             if bookmarkFingerprint(forBlock: block) == fingerprint {
                 return i
             }

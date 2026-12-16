@@ -19,6 +19,13 @@ import Foundation
 /// by the fence-aware splitter. The same backtick-run tracking handles
 /// inline spans within prose blocks.
 func smartenMarkdown(_ source: String) -> String {
+    // Fast early exit when the block contains none of the punctuation marks
+    // smartenMarkdown could ever rewrite (`"`, `'`, `-`, `.`).
+    let hasSmartableChar = source.utf8.contains { b in
+        b == 0x22 || b == 0x27 || b == 0x2D || b == 0x2E
+    }
+    if !hasSmartableChar { return source }
+
     // Whole-block fenced code: nothing to smarten. Cheap early-exit.
     let trimmed = source.trimmingCharacters(in: .whitespaces)
     if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") {
@@ -242,12 +249,28 @@ private func looksLikeThematicBreakLine(_ line: some StringProtocol) -> Bool {
 /// recognizer fires on the same cue, so if we'd corrupt it we'd corrupt the
 /// table.
 private func looksLikeTableBlock(_ source: String) -> Bool {
-    let allowed: Set<Character> = ["|", "-", ":", " ", "\t"]
+    // Fast-path: a GFM table separator row must contain both `|` and `-`.
+    // Almost all prose paragraphs lack `|`, avoiding per-line splitting.
+    guard source.utf8.contains(UInt8(ascii: "|")),
+          source.utf8.contains(UInt8(ascii: "-")) else {
+        return false
+    }
     for raw in source.split(separator: "\n", omittingEmptySubsequences: false) {
         let line = raw.trimmingCharacters(in: .whitespaces)
         if line.isEmpty { continue }
-        if !line.allSatisfy({ allowed.contains($0) }) { continue }
-        if line.contains("-") && line.filter({ $0 == "|" }).count >= 2 {
+        var hasDash = false
+        var pipeCount = 0
+        var allAllowed = true
+        for b in line.utf8 {
+            switch b {
+            case UInt8(ascii: "|"): pipeCount += 1
+            case UInt8(ascii: "-"): hasDash = true
+            case UInt8(ascii: ":"), UInt8(ascii: " "), UInt8(ascii: "\t"): break
+            default: allAllowed = false
+            }
+            if !allAllowed { break }
+        }
+        if allAllowed && hasDash && pipeCount >= 2 {
             return true
         }
     }

@@ -983,6 +983,11 @@ final class ThemeManager: ObservableObject {
     /// `zoomOut` / `resetZoom`; clamped to `[fontScaleMin, fontScaleMax]`.
     @Published var fontScale: Double = 1.0
 
+    /// Cached MarkdownUI `Theme` for `(current, fontScale)`. Rebuilt only when
+    /// the theme or font scale actually changes, avoiding per-block closure
+    /// reconstruction on every SwiftUI body pass.
+    private(set) var cachedMarkdownTheme: Theme = MDVTheme.default.markdownTheme(scale: 1.0)
+
     /// Zoom step (10%) and floor/ceiling. The floor stops a font from
     /// becoming illegibly small; the ceiling avoids body type that
     /// overflows the column at typical window sizes.
@@ -996,6 +1001,7 @@ final class ThemeManager: ObservableObject {
         self.selectedID = storedID
         self.fontScale = Self.clampScale(storedFontScale)
         self.current = Self.resolve(id: storedID)
+        self.cachedMarkdownTheme = self.current.markdownTheme(scale: self.fontScale)
         // KVO on effectiveAppearance: the OS posts when the user toggles
         // dark mode, when scheduled night-shift fires, or when the
         // appearance is forced on a per-window basis. We only re-resolve
@@ -1021,7 +1027,12 @@ final class ThemeManager: ObservableObject {
     func setSelection(_ id: String) {
         selectedID = id
         storedID = id
-        current = Self.resolve(id: id)
+        let next = Self.resolve(id: id)
+        FontRegistration.ensureRegistered(forThemeID: next.id)
+        if next.id != current.id {
+            cachedMarkdownTheme = next.markdownTheme(scale: fontScale)
+        }
+        current = next
     }
 
     func zoomIn()    { setFontScale(fontScale + Self.fontScaleStep) }
@@ -1034,6 +1045,7 @@ final class ThemeManager: ObservableObject {
         // (1.0 + 0.1 + 0.1 ≠ 1.2 exactly otherwise).
         let snapped = (clamped * 10).rounded() / 10
         guard snapped != fontScale else { return }
+        cachedMarkdownTheme = current.markdownTheme(scale: snapped)
         fontScale = snapped
         storedFontScale = snapped
     }
@@ -1045,7 +1057,10 @@ final class ThemeManager: ObservableObject {
     private func systemAppearanceChanged() {
         guard selectedID == Self.systemID else { return }
         let resolved = Self.resolve(id: Self.systemID)
-        if resolved.id != current.id { current = resolved }
+        if resolved.id != current.id {
+            cachedMarkdownTheme = resolved.markdownTheme(scale: fontScale)
+            current = resolved
+        }
     }
 
     private static func resolve(id: String) -> MDVTheme {

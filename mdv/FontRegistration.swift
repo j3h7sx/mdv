@@ -13,17 +13,23 @@ enum FontRegistration {
     /// Besley: six weights for the Solarium reading themes — Owen Earl's
     /// slab-serif revival (Indestructible Type, OFL), tuned for sustained
     /// screen reading.
-    private static let bundledFonts = [
+    private static let alegreyaFonts = [
         "Alegreya-Regular",
         "Alegreya-Italic",
         "Alegreya-Medium",
         "Alegreya-Bold",
         "Alegreya-BoldItalic",
         "Alegreya-ExtraBold",
+    ]
+
+    private static let openDyslexicFonts = [
         "OpenDyslexic-Regular",
         "OpenDyslexic-Italic",
         "OpenDyslexic-Bold",
         "OpenDyslexic-Bold-Italic",
+    ]
+
+    private static let besleyFonts = [
         "Besley-Regular",
         "Besley-Italic",
         "Besley-SemiBold",
@@ -32,36 +38,73 @@ enum FontRegistration {
         "Besley-BoldItalic",
     ]
 
-    static func registerBundledFonts() {
-        for name in bundledFonts {
-            guard let url = Bundle.main.url(forResource: name, withExtension: "otf") else {
+    private static let allFonts = alegreyaFonts + openDyslexicFonts + besleyFonts
+    private static let lock = NSLock()
+    private static var registered: Set<String> = []
+
+    private static func registerFonts(_ names: [String]) {
+        var urls: [CFURL] = []
+        var toMark: [String] = []
+        lock.lock()
+        for name in names where !registered.contains(name) {
+            if let url = Bundle.main.url(forResource: name, withExtension: "otf") {
+                urls.append(url as CFURL)
+                toMark.append(name)
+            } else {
                 NSLog("[mdv] missing bundled font: \(name).otf")
-                continue
             }
+        }
+        for name in toMark { registered.insert(name) }
+        lock.unlock()
+
+        guard !urls.isEmpty else { return }
+        for url in urls {
             var error: Unmanaged<CFError>?
-            let ok = CTFontManagerRegisterFontsForURL(url as CFURL, .process, &error)
+            let ok = CTFontManagerRegisterFontsForURL(url, .process, &error)
             if !ok, let e = error?.takeRetainedValue() {
-                // Already-registered errors are benign on relaunch in the same
-                // session; log and move on.
-                NSLog("[mdv] register \(name): \(e)")
+                NSLog("[mdv] register font: \(e)")
+            }
+        }
+    }
+
+    /// Synchronously ensures bundled fonts required by `themeID` are registered
+    /// before that theme renders. No-op for SF Pro themes.
+    static func ensureRegistered(forThemeID themeID: String) {
+        switch themeID {
+        case "sevilla":
+            registerFonts(alegreyaFonts)
+        case "solarium-daylight", "solarium-moonlight":
+            registerFonts(besleyFonts)
+        case "standard-erin-light", "standard-erin-dark":
+            registerFonts(openDyslexicFonts)
+        default:
+            break
+        }
+    }
+
+    static func registerBundledFonts() {
+        // Resolve whether the commercial Dyslexie family is installed using a
+        // targeted CoreText descriptor lookup instead of enumerating every font
+        // family on the system via `NSFontManager.shared.availableFontFamilies`.
+        for candidate in ["Dyslexie", "Dyslexie LT", "Dyslexie Regular"] {
+            let desc = CTFontDescriptorCreateWithAttributes(
+                [kCTFontFamilyNameAttribute: candidate] as CFDictionary
+            )
+            if CTFontDescriptorCreateMatchingFontDescriptor(desc, nil) != nil {
+                dyslexiaBodyFamily = candidate
+                break
             }
         }
 
-        // Resolve the Dyslexia themes' body family while we're already in App.init
-        // on the main thread, AppKit is up, and the bundled OpenDyslexic has just
-        // been registered. Doing this here (instead of from a `static let` lazy
-        // initializer that fires on first MDVTheme access) was a stability fix:
-        // on macOS 14.4 the lazy-static-let path triggered a Swift runtime
-        // EXC_BREAKPOINT inside ThemeManager.init when MDVTheme.standardErin
-        // was constructed for the first time. Resolving up-front avoids that.
-        let families = NSFontManager.shared.availableFontFamilies
-        for candidate in ["Dyslexie", "Dyslexie LT", "Dyslexie Regular"] {
-            if families.contains(candidate) {
-                dyslexiaBodyFamily = candidate
-                return
-            }
+        // Only register the active theme's bundled font synchronously at launch;
+        // register the remaining bundled faces asynchronously so startup isn't
+        // blocked registering 16 OTF files when the active theme uses SF Pro.
+        let storedThemeID = UserDefaults.standard.string(forKey: "mdv_theme_id") ?? MDVTheme.default.id
+        ensureRegistered(forThemeID: storedThemeID)
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            registerFonts(allFonts)
         }
-        // Fallback already in place from the property's default value.
     }
 
     /// Family name to use for the Standard Erin themes' body text. Prefers
